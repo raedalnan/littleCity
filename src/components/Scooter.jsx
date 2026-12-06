@@ -1,212 +1,197 @@
-import { useEffect, useState, useRef } from "react";
-import { RigidBody, CylinderCollider, BallCollider } from "@react-three/rapier";
-import {
-  useGLTF,
-  Html,
-  useKeyboardControls,
-  useAnimations,
-} from "@react-three/drei";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { CylinderCollider, RigidBody, RoundCuboidCollider, useBeforePhysicsStep, useRapier } from "@react-three/rapier";
+import { Html, useAnimations, useGLTF, useKeyboardControls } from "@react-three/drei";
 import { useFrame } from "@react-three/fiber";
-import { Vector3, Quaternion, MathUtils } from "three";
+import { MathUtils, Quaternion, Vector3 } from "three";
 import { useGameStore } from "../store.js";
-import { useTouchInput } from "../store/touchInput";
+import { useTouchInput } from "../store/touchInput.js";
+import { PHYSICS_STEP, readMoveInput } from "../motion.js";
+import { findDismountPosition, PLAYER_HALF_HEIGHT, PLAYER_RADIUS, SCOOTER_HULL, SCOOTER_HULL_HEIGHT, scooterCurbLift } from "../collisions.js";
 
-// Tunables --------------------------------------------------------------
 const MAX_SPEED = 12;
-const REVERSE_MAX_SPEED = MAX_SPEED * 0.3;
-const ACCEL_RATE = 6;
-const BRAKE_RATE = 9;
-const DRAG_RATE = 3;
-const STOP_THRESHOLD = 0.05;
-const MAX_TURN_RATE = 2.4;
-const MIN_TURN_RATE = 0.7;
-const MAX_LEAN = 0.35;
-const LEAN_DAMP = 6;
+const REVERSE_SPEED = 3.4;
+const UP = new Vector3(0, 1, 0);
 
 export default function Scooter() {
-  const scooter0 = useGLTF("./scooter.glb");
-  const scooter1 = useGLTF("./rider.glb");
-
+  const scooter = useGLTF("./scooter.glb");
+  const rider = useGLTF("./rider.glb");
+  const isMounted = useGameStore((state) => state.isMounted);
   const [isPlayerNear, setIsPlayerNear] = useState(false);
-  const [isMounted, setIsMounted] = useState(false);
-
+  const [blockedExit, setBlockedExit] = useState(false);
   const modelRef = useRef();
   const rigidBodyRef = useRef();
-  const rotation = useRef(0);
-  const currentSpeed = useRef(0);
-
+  const hullRef = useRef();
+  const heading = useRef(0);
+  const steering = useRef(0);
   const [subscribeKeys, getKeys] = useKeyboardControls();
-
-  const zuSetIsMounted = useGameStore((state) => state.setIsMounted);
-  const setLastLocation = useGameStore((state) => state.setLastLocation);
-  const setTargetPosition = useGameStore((state) => state.setTargetPosition);
-  const setSpeed = useGameStore((state) => state.setSpeed);
-
-  const move = useTouchInput((state) => state.move);
-  const rideRequested = useTouchInput((state) => state.RideRequested);
-  const consumeRide = useTouchInput((state) => state.consumeRide);
-
-  const { actions } = useAnimations(scooter1.animations, modelRef);
+  const { actions } = useAnimations(rider.animations, modelRef);
+  const { world, rapier } = useRapier();
+  const scratch = useMemo(() => ({
+    input: new Vector3(), rotation: new Quaternion(), velocity: new Vector3(),
+    hull: new rapier.RoundCuboid(...SCOOTER_HULL),
+    exitCapsule: new rapier.Capsule(PLAYER_HALF_HEIGHT, PLAYER_RADIUS + 0.015),
+    exitRay: new rapier.Ray(new Vector3(), new Vector3(0, -1, 0)),
+    curbRay: new rapier.Ray(new Vector3(), new Vector3(0, -1, 0)),
+  }), [rapier]);
 
   useEffect(() => {
-    scooter0.scene.traverse((child) => {
-      if (child.isMesh) {
-        child.receiveShadow = true;
-        child.castShadow = true;
-      }
-    });
-    scooter1.scene.traverse((child) => {
-      if (child.isMesh) {
-        child.receiveShadow = true;
-        child.castShadow = true;
-      }
-    });
-  }, [scooter0.scene, scooter1.scene]);
+    const anchor = modelRef.current?.parent;
+    if (!anchor) return;
+    useGameStore.setState({ scooterAnchor: anchor });
+    return () => {
+      if (useGameStore.getState().scooterAnchor === anchor) useGameStore.setState({ scooterAnchor: null });
+    };
+  }, []);
 
   useEffect(() => {
-    if (!rideRequested) return;
+    for (const scene of [scooter.scene, rider.scene]) {
+      scene.traverse((child) => {
+        if (child.isMesh) {
+          child.receiveShadow = true;
+          child.castShadow = true;
+        }
+      });
+    }
+  }, [scooter.scene, rider.scene]);
 
-    if (isPlayerNear && !isMounted) {
-      setIsMounted(true);
-      zuSetIsMounted(true);
-    } else if (isMounted) {
-      setIsMounted(false);
-      zuSetIsMounted(false);
+  useEffect(() => {
+    function toggleMount() {
+      const game = useGameStore.getState();
+      const body = rigidBodyRef.current;
+      if (!body || (!game.isMounted && !isPlayerNear)) return;
 
-      const pos = rigidBodyRef.current?.translation();
+      if (game.isMounted) {
+        const exit = findDismountPosition(world, rapier, body, heading.current, scratch.exitCapsule, scratch.exitRay);
+        if (!exit) {
+          setBlockedExit(true);
+          return;
+        }
+        game.setLastLocation(exit);
+        body.setLinvel({ x: 0, y: body.linvel().y, z: 0 }, true);
+        steering.current = 0;
+      }
+      setBlockedExit(false);
+      useTouchInput.getState().consumeJump();
+      game.setIsMounted(!game.isMounted);
+    }
+    const unsubscribeKeys = subscribeKeys((keys) => keys.mount, (pressed) => {
+      if (pressed) toggleMount();
+    });
+    const unsubscribeTouch = useTouchInput.subscribe((state, previous) => {
+      if (state.RideRequested && !previous.RideRequested) {
+        state.consumeRide();
+        toggleMount();
+      }
+    });
+    return () => {
+      unsubscribeKeys();
+      unsubscribeTouch();
+    };
+  }, [isPlayerNear, rapier, scratch, subscribeKeys, world]);
 
-      if (pos) {
-        setLastLocation({
-          x: pos.x,
-          y: pos.y,
-          z: pos.z,
-        });
+  useEffect(() => {
+    if (!isMounted) return;
+    const action = actions.Action;
+    action?.reset().play();
+    return () => action?.stop();
+  }, [actions, isMounted]);
+
+  useEffect(() => {
+    if (!blockedExit) return;
+    const timeout = window.setTimeout(() => setBlockedExit(false), 2200);
+    return () => window.clearTimeout(timeout);
+  }, [blockedExit]);
+
+  useBeforePhysicsStep(() => {
+    const body = rigidBodyRef.current;
+    const hull = hullRef.current;
+    if (!body || !hull || !isMounted) return;
+
+    const input = readMoveInput(getKeys(), useTouchInput.getState().move, scratch.input);
+    const velocity = body.linvel();
+    const sin = Math.sin(heading.current);
+    const cos = Math.cos(heading.current);
+    const forwardSpeed = velocity.x * sin + velocity.z * cos;
+    const lateralSpeed = velocity.x * cos - velocity.z * sin;
+    const target = input.z * (input.z < 0 ? REVERSE_SPEED : MAX_SPEED);
+    const braking = target * forwardSpeed < 0;
+    const acceleration = braking ? 24 : input.z === 0 ? 5 : 12;
+    const speed = forwardSpeed + MathUtils.clamp(
+      (braking ? 0 : target) - forwardSpeed, -acceleration * PHYSICS_STEP, acceleration * PHYSICS_STEP,
+    );
+
+    steering.current = MathUtils.damp(steering.current, -input.x, 13, PHYSICS_STEP);
+    const turnRate = MathUtils.lerp(2.5, 1.05, Math.min(1, Math.abs(speed) / MAX_SPEED));
+    const rolling = MathUtils.clamp(forwardSpeed / 2.5, -1, 1);
+    const turn = steering.current * rolling * turnRate * PHYSICS_STEP;
+    if (Math.abs(turn) > 0.0001) {
+      const nextHeading = heading.current + turn;
+      const position = body.translation();
+      position.y += SCOOTER_HULL_HEIGHT + 0.035;
+      scratch.rotation.setFromAxisAngle(UP, nextHeading);
+      // Rapier rotations set directly by the controller are outside the linear CCD sweep.
+      const blocked = world.intersectionWithShape(
+        position, scratch.rotation, scratch.hull,
+        rapier.QueryFilterFlags.EXCLUDE_SENSORS, undefined, undefined, body,
+      );
+      if (!blocked) {
+        heading.current = nextHeading;
+        body.setRotation(scratch.rotation, true);
       }
     }
 
-    consumeRide();
-  }, [
-    rideRequested,
-    isPlayerNear,
-    isMounted,
-    consumeRide,
-    zuSetIsMounted,
-    setLastLocation,
-  ]);
-
-  useEffect(() => {
-    return subscribeKeys(
-      (state) => state.mount,
-      (pressed) => {
-        if (!pressed) return;
-        if (isPlayerNear && !isMounted) {
-          setIsMounted(true);
-          zuSetIsMounted(true);
-        } else if (isMounted) {
-          setIsMounted(false);
-          zuSetIsMounted(false);
-          const pos = rigidBodyRef.current?.translation();
-          if (pos) setLastLocation({ x: pos.x, y: pos.y, z: pos.z });
-        }
-      },
+    const grip = MathUtils.damp(lateralSpeed, 0, 16, PHYSICS_STEP);
+    const nextSin = Math.sin(heading.current);
+    const nextCos = Math.cos(heading.current);
+    const desired = scratch.velocity.set(
+      speed * nextSin + grip * nextCos, velocity.y, speed * nextCos - grip * nextSin,
     );
-  }, [isPlayerNear, isMounted, subscribeKeys, zuSetIsMounted, setLastLocation]);
+    const { x: driveX, z: driveZ } = desired;
+    let blocked = false;
+    // Remove throttle into walls while keeping motion along them and away from them.
+    world.contactPairsWith(hull, (other) => {
+      world.contactPair(hull, other, (contact, flipped) => {
+        if (contact.numSolverContacts() === 0 || contact.solverContactDist(0) > 0.035) return;
+        const normal = contact.normal();
+        if (Math.abs(normal.y) > 0.45) return;
+        const x = flipped ? -normal.x : normal.x;
+        const z = flipped ? -normal.z : normal.z;
+        const intoWall = (desired.x * x + desired.z * z) / (x * x + z * z);
+        if (intoWall > 0) {
+          blocked = true;
+          desired.x -= intoWall * x;
+          desired.z -= intoWall * z;
+        }
+      });
+    });
+    if (blocked && input.z !== 0) {
+      const position = body.translation();
+      const lift = scooterCurbLift(
+        world, rapier, position, body.rotation(), heading.current,
+        { x: driveX, y: velocity.y, z: driveZ }, scratch.hull, scratch.curbRay,
+      );
+      if (lift > 0) {
+        body.setTranslation({ ...position, y: position.y + lift }, true);
+        desired.set(driveX, 0, driveZ);
+      }
+    }
+    body.setLinvel(desired, true);
+  });
 
   useFrame((_, delta) => {
-    if (!modelRef.current || !rigidBodyRef.current || !isMounted) return;
-
-    actions["Action"]?.play();
-
-    const { forward, backward, left, right } = getKeys();
-
-    // Touch joystick
-    const touchForward = move.z > 0.15;
-    const touchBackward = move.z < -0.15;
-    const touchLeft = move.x < -0.15;
-    const touchRight = move.x > 0.15;
-
-    // Combine keyboard + touch input
-    const isForward = forward || touchForward;
-    const isBackward = backward || touchBackward;
-    const isLeft = left || touchLeft;
-    const isRight = right || touchRight;
-    const currentVel = rigidBodyRef.current.linvel();
-
-    const speedRatio = MathUtils.clamp(
-      Math.abs(currentSpeed.current) / MAX_SPEED,
-      0,
-      1,
-    );
-    const turnRate = MathUtils.lerp(MAX_TURN_RATE, MIN_TURN_RATE, speedRatio);
-    const canTurn = Math.abs(currentSpeed.current) > STOP_THRESHOLD;
-    let turnInput = 0;
-    if (canTurn) {
-      if (isLeft) {
-        rotation.current += turnRate * delta;
-        turnInput = 1;
-      }
-
-      if (isRight) {
-        rotation.current -= turnRate * delta;
-        turnInput = -1;
-      }
+    const body = rigidBodyRef.current;
+    const actor = modelRef.current;
+    if (!body || !actor) return;
+    if (!isMounted) {
+      actor.rotation.z = 0;
+      return;
     }
-
-    const quat = new Quaternion().setFromAxisAngle(
-      { x: 0, y: 1, z: 0 },
-      rotation.current,
-    );
-    rigidBodyRef.current.setRotation(quat, true);
-
-    let targetSpeed = 0;
-    if (isForward) targetSpeed = MAX_SPEED;
-    else if (isBackward) targetSpeed = -REVERSE_MAX_SPEED;
-
-    const isBraking =
-      (targetSpeed === 0 && Math.abs(currentSpeed.current) > STOP_THRESHOLD) ||
-      (isForward && currentSpeed.current < 0) ||
-      (isBackward && currentSpeed.current > 0);
-
-    const rate =
-      targetSpeed !== 0 && !isBraking
-        ? ACCEL_RATE
-        : isBraking
-          ? BRAKE_RATE
-          : DRAG_RATE;
-    currentSpeed.current = MathUtils.damp(
-      currentSpeed.current,
-      targetSpeed,
-      rate,
-      delta,
-    );
-    if (Math.abs(currentSpeed.current) < STOP_THRESHOLD)
-      currentSpeed.current = 0;
-
-    const direction = new Vector3(0, 0, 1).applyAxisAngle(
-      new Vector3(0, 1, 0),
-      rotation.current,
-    );
-    rigidBodyRef.current.setLinvel(
-      {
-        x: direction.x * currentSpeed.current,
-        y: currentVel.y,
-        z: direction.z * currentSpeed.current,
-      },
-      true,
-    );
-
-    const targetLean = -turnInput * MAX_LEAN * speedRatio;
-    modelRef.current.rotation.z = MathUtils.damp(
-      modelRef.current.rotation.z,
-      targetLean,
-      LEAN_DAMP,
-      delta,
-    );
-
-    const pos = rigidBodyRef.current.translation();
-    setTargetPosition({ x: pos.x, y: pos.y, z: pos.z });
-    setSpeed(Math.abs(currentSpeed.current) * 3.6); // m/s -> km/h
-  });
+    const { x, z } = body.linvel();
+    const speed = Math.hypot(x, z);
+    const lean = -steering.current * 0.3 * Math.min(1, speed / MAX_SPEED);
+    actor.rotation.z = MathUtils.damp(actor.rotation.z, lean, 8, delta);
+    useGameStore.getState().setPlayerPose(body.translation(), heading.current, speed * 3.6, actor.parent);
+  }, -1.5);
 
   return (
     <RigidBody
@@ -215,7 +200,8 @@ export default function Scooter() {
       colliders={false}
       enabledRotations={[false, false, false]}
       ref={rigidBodyRef}
-      interpolate={true}
+      linearDamping={isMounted ? 0 : 4}
+      ccd
     >
       <CylinderCollider
         args={[1, 2]}
@@ -229,41 +215,30 @@ export default function Scooter() {
             setIsPlayerNear(false);
         }}
       />
-      <BallCollider args={[0.19]} position={[0, 0.12, 0.5]} friction={0.5} />
-      <BallCollider args={[0.19]} position={[0, 0.12, -0.45]} friction={0.5} />
+      <RoundCuboidCollider
+        ref={hullRef}
+        args={SCOOTER_HULL}
+        position={[0, SCOOTER_HULL_HEIGHT, 0]}
+        contactSkin={0.018}
+        friction={0}
+        frictionCombineRule={rapier.CoefficientCombineRule.Min}
+      />
 
-      {isPlayerNear && !isMounted && (
-        <Html position={[0, 1.5, 0]} center>
-          <div
-            style={{
-              background: "rgba(0,0,0,0.7)",
-              color: "white",
-              padding: "6px 12px",
-              borderRadius: "6px",
-              whiteSpace: "nowrap",
-              fontFamily: "monospace",
-              fontSize: 12,
-            }}
-          >
-            Press F or tap Ride
-          </div>
+      {isMounted && blockedExit && (
+        <Html position={[0, 2, 0]} center wrapperClass="scooter-prompt-anchor">
+          <div className="scooter-prompt" role="status">No room to dismount</div>
         </Html>
       )}
 
-      {!isMounted && (
-        <primitive
-          object={scooter0.scene}
-          ref={modelRef}
-          position={[0, 0, 0]}
-        />
+      {isPlayerNear && !isMounted && (
+        <Html position={[0, 1.5, 0]} center wrapperClass="scooter-prompt-anchor">
+          <div className="scooter-prompt">Press F or tap Ride</div>
+        </Html>
       )}
-      {isMounted && (
-        <primitive
-          object={scooter1.scene}
-          ref={modelRef}
-          position={[0, 0, 0]}
-        />
-      )}
+
+      <group ref={modelRef}>
+        {isMounted ? <primitive object={rider.scene} /> : <primitive object={scooter.scene} />}
+      </group>
     </RigidBody>
   );
 }

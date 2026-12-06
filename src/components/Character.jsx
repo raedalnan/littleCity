@@ -1,80 +1,42 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useAnimations, useGLTF, useKeyboardControls } from "@react-three/drei";
-import { useFrame } from "@react-three/fiber";
-import { CapsuleCollider, RigidBody, useRapier } from "@react-three/rapier";
-import { Vector3 } from "three";
-import { useGameStore } from "../store";
-import { useTouchInput } from "../store/touchInput";
+import { useFrame, useThree } from "@react-three/fiber";
+import { CapsuleCollider, RigidBody, useBeforePhysicsStep, useRapier } from "@react-three/rapier";
+import { LoopOnce, MathUtils, Vector3 } from "three";
+import { useGameStore } from "../store.js";
+import { useTouchInput } from "../store/touchInput.js";
+import { PHYSICS_STEP, dampAngle, readMoveInput } from "../motion.js";
+import { PLAYER_CONTACT_SKIN, PLAYER_FOOT_OFFSET, PLAYER_HALF_HEIGHT, PLAYER_RADIUS } from "../collisions.js";
 
 const WALK_SPEED = 3;
 const RUN_SPEED = 6;
-const ROTATION_SPEED = 3;
-const JUMP_VELOCITY = 5;
-const GROUND_RAY_LENGTH = 1.3;
-const MOVE_EPS = 0.05;
-const CATEGORY_FADE = 0.15;
-const JUMP_FADE = 0.1;
-
-const GROUND_ACCEL = 10;
-const AIR_ACCEL = 3;
-
-function clamp(v, min, max) {
-  return Math.min(max, Math.max(min, v));
-}
-
-function damp(current, target, lambda, delta) {
-  return current + (target - current) * (1 - Math.exp(-lambda * delta));
-}
+const JUMP_SPEED = 5.3;
+const JUMP_BUFFER = 0.14;
+const COYOTE_TIME = 0.1;
+const ANIMATIONS = ["idle", "walking", "running", "jumping"];
 
 export default function Character() {
+  const bodyRef = useRef();
   const modelRef = useRef();
-  const rigidBodyRef = useRef();
-
-  const rotation = useRef(0);
-  const currentSpeed = useRef(0);
-  const isJumping = useRef(false);
-  const jumpKeyLatch = useRef(false);
-  const currentCategory = useRef("idle");
-
-  const directionScratch = useRef(new Vector3());
-  const upAxis = useRef(new Vector3(0, 1, 0));
-
+  const motion = useRef({ heading: 0, jumpBuffer: 0, groundGrace: 0, airborne: false });
+  const camera = useThree((state) => state.camera);
   const { world, rapier } = useRapier();
-
-  const lastLocation = useGameStore((state) => state.lastLocation);
-  const setTargetPosition = useGameStore((state) => state.setTargetPosition);
-  const setSpeed = useGameStore((state) => state.setSpeed);
+  const groundRay = useMemo(() => new rapier.Ray(new Vector3(), new Vector3(0, -1, 0)), [rapier]);
+  const scratch = useMemo(() => ({
+    input: new Vector3(), forward: new Vector3(), direction: new Vector3(),
+  }), []);
 
   const model = useGLTF("./Character.glb");
-  const [, getKeys] = useKeyboardControls();
+  const [subscribeKeys, getKeys] = useKeyboardControls();
   const { actions } = useAnimations(model.animations, modelRef);
+  const [spawn] = useState(() => {
+    const { x, y, z } = useGameStore.getState().lastLocation;
+    return [x, y, z];
+  });
 
-  function checkGrounded() {
-    if (!rigidBodyRef.current) return false;
-    const origin = rigidBodyRef.current.translation();
-    const ray = new rapier.Ray(origin, { x: 0, y: -1, z: 0 });
-    const hit = world.castRay(
-      ray,
-      GROUND_RAY_LENGTH,
-      true,
-      undefined,
-      undefined,
-      undefined,
-      rigidBodyRef.current,
-    );
-    return hit !== null;
-  }
-
-  useEffect(() => {
-    if (!rigidBodyRef.current) return;
-    rigidBodyRef.current.setTranslation(
-      { x: lastLocation.x + 1, y: lastLocation.y + 2, z: lastLocation.z },
-      true,
-    );
-    rigidBodyRef.current.setLinvel({ x: 0, y: 0, z: 0 }, true);
-    actions.idle?.reset().fadeIn(0.2).play();
-    currentCategory.current = "idle";
-  }, []);
+  useEffect(() => subscribeKeys((keys) => keys.jump, (pressed) => {
+    if (pressed) motion.current.jumpBuffer = JUMP_BUFFER;
+  }), [subscribeKeys]);
 
   useEffect(() => {
     model.scene.traverse((child) => {
@@ -83,141 +45,127 @@ export default function Character() {
         child.castShadow = true;
       }
     });
-  }, [model.scene]);
+    for (const name of ANIMATIONS) {
+      actions[name]?.reset().setEffectiveWeight(name === "idle" ? 1 : 0).play();
+    }
+    actions.jumping?.setLoop(LoopOnce, 1);
+    if (actions.jumping) actions.jumping.clampWhenFinished = true;
+  }, [actions, model.scene]);
 
-  useFrame((_, delta) => {
-    if (!modelRef.current || !rigidBodyRef.current) return;
+  useBeforePhysicsStep(() => {
+    const body = bodyRef.current;
+    if (!body) return;
 
-    const {
-      forward,
-      backward,
-      left,
-      right,
-      run: keyRunning,
-      jump: keyJumpHeld,
-    } = getKeys();
+    const state = motion.current;
+    const keys = getKeys();
     const touch = useTouchInput.getState();
-
-    const analogTurn = clamp(
-      (left ? 1 : 0) - (right ? 1 : 0) - touch.move.x,
-      -1,
-      1,
-    );
-    const analogForward = clamp(
-      (forward ? 1 : 0) - (backward ? 1 : 0) + touch.move.z,
-      -1,
-      1,
-    );
-    const running = keyRunning || touch.running;
-
-    const jumpEdge =
-      (keyJumpHeld && !jumpKeyLatch.current) || touch.jumpRequested;
-    jumpKeyLatch.current = keyJumpHeld;
-    if (touch.jumpRequested) touch.consumeJump();
-
-    const grounded = checkGrounded();
-
-    rotation.current += ROTATION_SPEED * analogTurn * delta;
-    modelRef.current.rotation.y = rotation.current;
-
-    const direction = directionScratch.current
-      .set(0, 0, 1)
-      .applyAxisAngle(upAxis.current, rotation.current);
-
-    const targetSpeed =
-      analogForward === 0
-        ? 0
-        : analogForward > 0
-          ? (running ? RUN_SPEED : WALK_SPEED) * analogForward
-          : WALK_SPEED * 0.4 * analogForward;
-
-    const accelRate = grounded ? GROUND_ACCEL : AIR_ACCEL;
-    currentSpeed.current = damp(
-      currentSpeed.current,
-      targetSpeed,
-      accelRate,
-      delta,
-    );
-
-    const currentVel = rigidBodyRef.current.linvel();
-    let verticalVel = currentVel.y;
-
-    if (jumpEdge && grounded && !isJumping.current) {
-      verticalVel = JUMP_VELOCITY;
-      isJumping.current = true;
-    }
-    if (isJumping.current && grounded && verticalVel <= 0.01) {
-      isJumping.current = false;
+    const velocity = body.linvel();
+    const position = body.translation();
+    const input = readMoveInput(keys, touch.move, scratch.input).clampLength(0, 1);
+    if (touch.jumpRequested) {
+      state.jumpBuffer = JUMP_BUFFER;
+      touch.consumeJump();
     }
 
-    rigidBodyRef.current.setLinvel(
-      {
-        x: direction.x * currentSpeed.current,
-        y: verticalVel,
-        z: direction.z * currentSpeed.current,
-      },
-      true,
-    );
-
-    const category = isJumping.current
-      ? "jump"
-      : currentSpeed.current < -MOVE_EPS
-        ? "backward"
-        : Math.abs(currentSpeed.current) > MOVE_EPS
-          ? "move"
-          : "idle";
-
-    if (currentCategory.current !== category) {
-      if (currentCategory.current === "idle")
-        actions.idle?.fadeOut(CATEGORY_FADE);
-      if (currentCategory.current === "backward")
-        actions.walkingBackwards?.fadeOut(CATEGORY_FADE);
-      if (currentCategory.current === "jump")
-        actions.jumping?.fadeOut(CATEGORY_FADE);
-      if (currentCategory.current === "move") {
-        actions.walking?.fadeOut(CATEGORY_FADE);
-        actions.running?.fadeOut(CATEGORY_FADE);
+    // Sample beneath the center and toward travel so pavement edges still support the capsule.
+    const probeX = velocity.x * 0.035;
+    const probeZ = velocity.z * 0.035;
+    let grounded = false;
+    if (velocity.y <= 0.5) {
+      for (const offset of [0, 1, -1]) {
+        groundRay.origin.set(position.x + probeX * offset, position.y, position.z + probeZ * offset);
+        const hit = world.castRayAndGetNormal(
+          groundRay, PLAYER_FOOT_OFFSET + 0.09, true,
+          rapier.QueryFilterFlags.EXCLUDE_SENSORS, undefined, undefined, body,
+        );
+        if (hit?.normal.y >= 0.65) {
+          grounded = true;
+          break;
+        }
+        if (probeX === 0 && probeZ === 0) break;
       }
+    }
+    state.groundGrace = grounded ? COYOTE_TIME : Math.max(0, state.groundGrace - PHYSICS_STEP);
+    state.airborne = !grounded;
 
-      if (category === "idle")
-        actions.idle?.reset().fadeIn(CATEGORY_FADE).play();
-      if (category === "backward")
-        actions.walkingBackwards?.reset().fadeIn(CATEGORY_FADE).play();
-      if (category === "jump")
-        actions.jumping?.reset().fadeIn(JUMP_FADE).play();
-      if (category === "move") {
-        actions.walking?.reset().fadeIn(CATEGORY_FADE).play();
-        actions.running?.reset().fadeIn(CATEGORY_FADE).play();
-      }
-      currentCategory.current = category;
+    camera.getWorldDirection(scratch.forward);
+    scratch.forward.y = 0;
+    scratch.forward.normalize();
+    const { x, z } = scratch.forward;
+    const direction = scratch.direction.set(
+      x * input.z - z * input.x, 0, z * input.z + x * input.x,
+    );
+    if (input.lengthSq() > 0) {
+      state.heading = dampAngle(state.heading, Math.atan2(direction.x, direction.z), 18, PHYSICS_STEP);
     }
 
-    if (category === "move") {
-      const blend = clamp(
-        (Math.abs(currentSpeed.current) - WALK_SPEED) /
-          (RUN_SPEED - WALK_SPEED),
-        0,
-        1,
-      );
-      actions.walking?.setEffectiveWeight(1 - blend);
-      actions.running?.setEffectiveWeight(blend);
+    const speed = keys.run || touch.running ? RUN_SPEED : WALK_SPEED;
+    const response = grounded ? (input.lengthSq() > 0 ? 18 : 24) : 4;
+    let verticalSpeed = velocity.y;
+    if (state.jumpBuffer > 0 && state.groundGrace > 0) {
+      verticalSpeed = JUMP_SPEED;
+      state.jumpBuffer = 0;
+      state.groundGrace = 0;
+      state.airborne = true;
     }
-
-    const pos = rigidBodyRef.current.translation();
-    setTargetPosition({ x: pos.x, y: pos.y, z: pos.z });
-    setSpeed(Math.abs(currentSpeed.current) * 3.6);
+    state.jumpBuffer = Math.max(0, state.jumpBuffer - PHYSICS_STEP);
+    body.setLinvel({
+      x: MathUtils.damp(velocity.x, direction.x * speed, response, PHYSICS_STEP),
+      y: verticalSpeed,
+      z: MathUtils.damp(velocity.z, direction.z * speed, response, PHYSICS_STEP),
+    }, true);
   });
+
+  const wasAirborne = useRef(false);
+  useFrame((_, delta) => {
+    const body = bodyRef.current;
+    const actor = modelRef.current;
+    if (!body || !actor) return;
+
+    const { heading, airborne } = motion.current;
+    actor.rotation.y = heading;
+    const velocity = body.linvel();
+    const speed = Math.hypot(velocity.x, velocity.z);
+    const moveWeight = MathUtils.smoothstep(speed, 0.12, 0.8);
+    const runWeight = MathUtils.smoothstep(speed, WALK_SPEED, RUN_SPEED);
+    if (airborne && !wasAirborne.current) actions.jumping?.reset().play();
+    wasAirborne.current = airborne;
+    const weights = [
+      airborne ? 0 : 1 - moveWeight,
+      airborne ? 0 : moveWeight * (1 - runWeight),
+      airborne ? 0 : moveWeight * runWeight,
+      airborne ? 1 : 0,
+    ];
+    for (const [index, name] of ANIMATIONS.entries()) {
+      const action = actions[name];
+      if (!action) continue;
+      // A clamped jump action can still fade out while its final pose is held.
+      action.setEffectiveWeight(MathUtils.damp(action.weight, weights[index], 16, delta));
+    }
+
+    const { x, y, z } = body.translation();
+    useGameStore.getState().setPlayerPose({ x, y, z }, heading, speed * 3.6, actor.parent);
+  }, -1.5);
 
   return (
     <RigidBody
+      position={spawn}
       colliders={false}
       type="dynamic"
-      ref={rigidBodyRef}
+      ref={bodyRef}
       enabledRotations={[false, false, false]}
+      ccd
       name="player"
     >
-      <CapsuleCollider args={[0.5, 0.3]} />
-      <primitive object={model.scene} ref={modelRef} position={[0, -0.8, 0]} />
+      <CapsuleCollider
+        args={[PLAYER_HALF_HEIGHT, PLAYER_RADIUS]}
+        friction={0}
+        frictionCombineRule={rapier.CoefficientCombineRule.Min}
+        contactSkin={PLAYER_CONTACT_SKIN}
+      />
+      <group ref={modelRef} position={[0, -PLAYER_FOOT_OFFSET - PLAYER_CONTACT_SKIN, 0]}>
+        <primitive object={model.scene} />
+      </group>
     </RigidBody>
   );
 }

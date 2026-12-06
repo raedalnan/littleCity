@@ -1,10 +1,11 @@
 import { Canvas } from "@react-three/fiber";
-import { Suspense } from "react";
+import { Suspense, useRef } from "react";
 import { KeyboardControls, useProgress } from "@react-three/drei";
 import { PCFSoftShadowMap } from "three";
 import Experience from "./components/Experience.jsx";
 import { useGameStore } from "./store.js";
 import TouchControls from "./components/TouchControls.jsx";
+import { MiniMap } from "./components/MiniMap.jsx";
 
 const keyboardMap = [
   { name: "forward", keys: ["ArrowUp", "KeyW"] },
@@ -82,11 +83,11 @@ function Hud() {
         <div style={styles.speedUnit}>KM/H</div>
       </div>
 
-      <div style={styles.coords}>
+      <div className="game-coordinates" style={styles.coords}>
         X {targetPosition.x.toFixed(1)} · Y {targetPosition.y.toFixed(1)} · Z{" "}
         {targetPosition.z.toFixed(1)}
       </div>
-      {isMounted && <div style={styles.prompt}>[F] Dismount</div>}
+      {isMounted && <div className="keyboard-ride-prompt" style={styles.prompt}>[F] Dismount</div>}
     </div>
   );
 }
@@ -102,8 +103,8 @@ const styles = {
   },
   speedometer: {
     position: "absolute",
-    top: 24,
-    right: 24,
+    top: "calc(24px + env(safe-area-inset-top))",
+    right: "calc(24px + env(safe-area-inset-right))",
     textAlign: "center",
     background: "rgba(0,0,0,0.55)",
     borderRadius: "50%",
@@ -118,8 +119,6 @@ const styles = {
   speedUnit: { fontSize: 11, opacity: 0.8, marginTop: 2 },
   coords: {
     position: "absolute",
-    bottom: 24,
-    left: 24,
     background: "rgba(0,0,0,0.55)",
     padding: "6px 10px",
     borderRadius: 6,
@@ -138,6 +137,7 @@ const styles = {
 };
 
 export default function App() {
+  const miniMapCanvas = useRef(null);
   return (
     <>
       <KeyboardControls map={keyboardMap}>
@@ -151,11 +151,12 @@ export default function App() {
           }}
         >
           <Suspense fallback={null}>
-            <Experience />
+            <Experience miniMapCanvas={miniMapCanvas} />
           </Suspense>
         </Canvas>
 
         <Hud />
+        <MiniMap canvasRef={miniMapCanvas} />
         <TouchControls />
       </KeyboardControls>
       <SafeLoader />
